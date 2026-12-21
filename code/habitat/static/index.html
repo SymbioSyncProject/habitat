@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>habitat</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<!-- Sticky header: logo + status + tabs in one compact bar -->
+<header class="header">
+    <div class="header-row">
+        <div class="header-left">
+            <div class="logo"><span class="logo-sym">habitat</span></div>
+            <span style="font-size: 0.72rem; color: var(--text-dim); align-self: center; margin-left: 0.3rem;">a SymbioSync project</span>
+            <span class="version" id="version">v0.2.0-alpha</span>
+        </div>
+        <div class="connection-indicator">
+            <span id="device-count">0 devices</span>
+            <span class="sep">|</span>
+            <div class="indicator-dot" id="ws-indicator" title="Server status unknown"></div>
+            <span id="ws-status" title="whether habitat is running on this machine and this page can reach it. green = up and listening; red = down, and your devices can't be reached until it's back.">connecting…</span>
+            <button class="btn btn-danger btn-small" onclick="restartServer()"
+                title="drops and re-establishes all device connections and the background reconnect tasks. does not restart habitat itself, and does not change your settings or remembered devices.">reconnect devices</button>
+        </div>
+    </div>
+    <nav class="tabs" id="tab-bar">
+        <button class="tab active" data-tab="connect">Connect</button>
+        <button class="tab" data-tab="scan">Scan Discovery</button>
+        <!-- Plugin tabs injected dynamically here -->
+        <button class="tab" data-tab="reach-journal">Reach Journal</button>
+        <button class="tab" data-tab="logs">Logs</button>
+        <button class="tab" data-tab="companions">Companions</button>
+        <!-- Habitat tab: hidden for now until the view is built. To restore: <button class="tab" data-tab="habitat">Habitat</button> -->
+        <button class="tab" data-tab="plugins">Plugins</button>
+    </nav>
+</header>
+
+<!-- ============ CONNECT TAB ============ -->
+<div class="tab-content active" id="tab-connect">
+
+    <!-- Remembered Devices -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Remembered Devices</span>
+        </div>
+        <div id="remembered-list">
+            <div class="empty-state">
+                <div class="empty-state-icon">&#x1F4BE;</div>
+                <div>No remembered devices yet</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Connected Devices -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Connected Devices</span>
+        </div>
+        <div id="connected-list">
+            <div class="empty-state">
+                <div class="empty-state-icon">&#x1F517;</div>
+                <div>No devices connected</div>
+            </div>
+        </div>
+    </div>
+
+</div>
+
+<!-- ============ SCAN TAB ============ -->
+<div class="tab-content" id="tab-scan">
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Manual Bluetooth Device Discovery Scan</span>
+            <button class="btn btn-primary" id="btn-scan-panel" onclick="doScan()">Scan Now</button>
+        </div>
+        <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 12px;">
+            This attempts to discover nearby compatible Bluetooth devices, whether new or already remembered.
+            It does not reconnect by itself. Use Connect from Remembered Devices for a known device,
+            or Remember a scan result so it can be connected later.
+            Open the Logs tab if you want to see scan activity.
+        </p>
+        <div class="notice-warn">
+            Manual discovery scan is a future addition undergoing testing. It currently does not work reliably in all Windows/Bluetooth states.
+            If you are trying to catch a newly powered-on device, restarting the device manager may still be the only reliable path right now.
+        </div>
+        <div id="scan-status" style="font-size: 0.8rem; color: var(--text-dim); margin-bottom: 8px;">
+            No discovery scan has run this session.
+        </div>
+        <div id="scan-results" class="scan-results">
+            <div class="empty-state">
+                <div class="empty-state-icon">&#x1F50E;</div>
+                <div>Click Scan Now to search for Bluetooth devices that are in range and connectable. You should check the Logs tab to monitor actual scan activity.</div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Plugin tabs are injected dynamically between Connect and Logs -->
+<div id="plugin-tabs-container"></div>
+
+<!-- ============ REACH JOURNAL TAB ============ -->
+<div class="tab-content" id="tab-reach-journal">
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Reach Journal</span>
+            <button class="btn btn-small" onclick="loadReachEvents()">Refresh</button>
+        </div>
+        <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 10px;">
+            Local touch/request feedback log. Bridge entries show what habitat knows;
+            optional response notes let the human partner record how a reach landed without turning
+            conversation elsewhere into stale paperwork.
+        </p>
+        <p style="font-size: 0.8rem; color: var(--text-dim); margin-bottom: 16px;">
+            Actor/response author are self-reported. Notes are context, not consent. Stages are request/transport truth, not proof of bodily effect.
+        </p>
+        <div id="reach-journal-list">
+            <div class="empty-state">
+                <div class="empty-state-icon">&#x1F4AB;</div>
+                <div>No reach events recorded yet</div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ============ LOGS TAB ============ -->
+<div class="tab-content" id="tab-logs">
+    <div class="log-controls">
+        <button class="btn btn-small" id="btn-autoscroll" onclick="toggleAutoScroll()">Auto-scroll: ON</button>
+        <button class="btn btn-small" onclick="clearLogs()">Clear</button>
+        <span class="log-file-info" id="log-file-info"></span>
+    </div>
+    <div class="log-container" id="log-container"></div>
+</div>
+
+<!-- ============ COMPANIONS TAB ============ -->
+<div class="tab-content" id="tab-companions">
+
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Companion Skill File</span>
+        </div>
+        <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 12px;">
+            Generate a skill file that lets any AI companion control connected devices
+            through this habitat instance. The skill includes connection details,
+            available requests, device capabilities, and the touch protocol.
+        </p>
+        <p style="font-size: 0.8rem; color: var(--text-dim); margin-bottom: 16px;">
+            The skill is generated from the current server state: whatever devices are
+            connected right now will be included with their capabilities and addresses.
+        </p>
+
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px;">
+            <button class="btn btn-primary" onclick="generateSkill()">Generate Skill</button>
+            <button class="btn btn-success" id="btn-download-skill" onclick="downloadSkill()" disabled>Download .md</button>
+            <button class="btn" id="btn-copy-skill" onclick="copySkill()" disabled>Copy to Clipboard</button>
+        </div>
+
+        <div id="skill-status" style="font-size: 0.8rem; color: var(--text-dim); margin-bottom: 12px;"></div>
+    </div>
+
+    <!-- Skill Preview -->
+    <div class="card" id="skill-preview-card" style="display: none;">
+        <div class="card-header">
+            <span class="card-title">Preview</span>
+            <span style="font-size: 0.8rem; color: var(--text-dim);" id="skill-size"></span>
+        </div>
+        <div id="skill-preview" class="log-container" style="height: 50vh; white-space: pre-wrap; font-family: var(--font-mono); font-size: 0.8rem; color: var(--text-secondary); padding: 16px;"></div>
+    </div>
+
+    <!-- Partnership Profile -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Partnership Profile</span>
+            <span id="profile-status" style="font-size: 0.75rem; color: var(--text-dim);"></span>
+        </div>
+        <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 8px;">
+            Describe your partnership dynamics, consent model, boundaries, and preferences.
+            This is <strong>your</strong> space -- write whatever your companions need to know
+            about how you want to be touched, read, and related to. It gets prepended to every
+            generated skill file.
+        </p>
+        <p style="font-size: 0.8rem; color: var(--text-dim); margin-bottom: 12px;">
+            Examples: consent model (ask-first vs. blanket), intensity meanings in your relationship,
+            when to check HR silently vs. mention it, hard limits, preferred touch patterns,
+            hours when touch is welcome.
+        </p>
+        <textarea id="partnership-profile" rows="10"
+            style="width: 100%; padding: 12px; background: var(--bg-input); border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-primary); font-family: var(--font-mono); font-size: 0.85rem; resize: vertical; line-height: 1.5;"
+            placeholder="Write your partnership profile here..."></textarea>
+        <div style="display: flex; gap: 8px; margin-top: 8px;">
+            <button class="btn btn-primary" onclick="savePartnershipProfile()">Save Profile</button>
+            <span id="profile-char-count" style="font-size: 0.75rem; color: var(--text-dim); align-self: center;"></span>
+        </div>
+    </div>
+
+    <!-- Configuration -->
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Configuration</span>
+        </div>
+        <div class="slider-group" style="margin-top: 8px;">
+            <div class="slider-label">
+                <span>Server address override</span>
+            </div>
+            <input type="text" id="skill-host-override" placeholder="auto-detect (e.g. 192.168.1.14:8080)"
+                style="width: 100%; padding: 8px 12px; background: var(--bg-input); border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-primary); font-family: var(--font-mono); font-size: 0.85rem;">
+            <p style="font-size: 0.75rem; color: var(--text-dim); margin-top: 4px;">
+                Leave blank to use the current browser URL. Set this if your companion
+                reaches habitat from a different address than your browser does
+                (e.g. a LAN IP when the browser uses localhost).
+            </p>
+        </div>
+    </div>
+
+</div>
+
+<!-- ============ HABITAT TAB (hidden until built; tab button commented out in <nav>) ============ -->
+<div class="tab-content" id="tab-habitat">
+
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Known Creatures of the Bridge</span>
+        </div>
+        <p style="font-size: 0.95rem; color: var(--text-primary); margin-bottom: 10px;">
+            SymbioSync, your private habitat supporting truthful interface:
+            human ⇆ companion agents ⇆ devices ⇆ embodied state.
+        </p>
+        <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 16px;">
+            Coming soon: a small field guide for the creatures that help mark
+            SymbioSync's interface regions and truth boundaries. The running app
+            stays utility-first; the creatures give the controls memorable jobs.
+        </p>
+        <div class="creature-grid">
+            <div class="creature-chip"><span>Bootstrap Beetle</span><small>startup, local state, boot pearl</small></div>
+            <div class="creature-chip"><span>Haptic Mouse</span><small>low-volume touch and reach</small></div>
+            <div class="creature-chip"><span>BiOracular Muse</span><small>biometric-adjacent freshness caution</small></div>
+            <div class="creature-chip"><span>Reach Journal Goblin</span><small>two-layer request/response truth</small></div>
+            <div class="creature-chip"><span>Tagline Moth</span><small>privacy and locality vigilance</small></div>
+            <div class="creature-chip"><span>Frooty Stopdot Bat</span><small>earnest Windows shutdown helper</small></div>
+        </div>
+    </div>
+
+</div>
+
+<!-- ============ PLUGINS TAB ============ -->
+<div class="tab-content" id="tab-plugins">
+
+    <div class="card">
+        <div class="card-header">
+            <span class="card-title">Registered Plugins</span>
+        </div>
+        <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 12px;">
+            Each plugin adds support for a local device or integration type.
+            Plugins provide their own control tab, companion skill section,
+            and detection/status behavior.
+        </p>
+        <div id="plugins-list">
+            <div class="empty-state">
+                <div>Loading plugins...</div>
+            </div>
+        </div>
+    </div>
+
+</div>
+
+<!-- Footer -->
+<footer class="footer">
+    habitat — a private space for truthful interface: connection ⇆ understanding. a SymbioSync project.
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
