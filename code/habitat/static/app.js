@@ -305,6 +305,20 @@ function doScan() {
     sendWS({ action: 'scan' });
 }
 
+function formatDeviceSubtitle(handle, type, manufacturerName, displayName) {
+    const parts = [];
+    if (manufacturerName && manufacturerName !== displayName) {
+        parts.push(esc(manufacturerName));
+    }
+    if (type) {
+        parts.push(esc(type));
+    }
+    if (handle) {
+        parts.push(`<span style="opacity:0.65; font-family:var(--font-mono); font-size:0.74rem;" title="Local encrypted-vault handle (raw hardware address stays encrypted in device_vault.sqlite)">${esc(handle)}</span>`);
+    }
+    return parts.join(' / ');
+}
+
 function renderScanResults(devices) {
     const container = document.getElementById('scan-results');
     const status = document.getElementById('scan-status');
@@ -321,7 +335,7 @@ function renderScanResults(devices) {
         <div class="scan-item">
             <div class="device-info">
                 <div class="device-name">${esc(d.name)}</div>
-                <div class="device-meta">${esc(d.address)} / ${esc(d.type)}</div>
+                <div class="device-meta">${formatDeviceSubtitle(d.address, d.type, d.manufacturer_name, d.name)}</div>
             </div>
             <div class="device-actions">
                 <span class="scan-rssi">${d.rssi ? d.rssi + ' dBm' : ''}</span>
@@ -433,7 +447,7 @@ function renderRemembered(remembered) {
             <div class="device-item ${isConnected ? 'connected' : 'disconnected'}">
                 <div class="device-info">
                     <div class="device-name">${esc(info.name || addr)}</div>
-                    <div class="device-meta">${esc(addr)} / ${esc(info.type || 'unknown')}
+                    <div class="device-meta">${formatDeviceSubtitle(addr, info.type || 'unknown', info.manufacturer_name, info.name)}
                         <span class="${isConnected ? 'status-text-connected' : 'badge badge-disconnected'}">
                             ${isConnected ? 'Connected' : 'Disconnected'}
                         </span>
@@ -470,9 +484,9 @@ function renderConnected(devices) {
         <div class="device-item connected">
             <div class="device-info">
                 <div class="device-name">${esc(d.name)}</div>
-                <div class="device-meta">${esc(addr)} / ${esc(d.device_type)}
+                <div class="device-meta">${formatDeviceSubtitle(addr, d.device_type, d.manufacturer_name, d.name)}
                     ${d.status.battery >= 0 ? `<span style="margin-left: 8px;">Battery: ${d.status.battery}%</span>` : ''}
-                    ${d.status.advertised_name && d.status.advertised_name !== d.name ? `<span style="margin-left: 8px;">BLE name: ${esc(d.status.advertised_name)}</span>` : ''}
+                    ${d.status.advertised_name && d.status.advertised_name !== d.name && d.status.advertised_name !== d.manufacturer_name ? `<span style="margin-left: 8px;">BLE name: ${esc(d.status.advertised_name)}</span>` : ''}
                     ${d.status.model ? `<span style="margin-left: 8px;">Model: ${esc(d.status.model)}</span>` : ''}
                     ${d.status.model_letter ? `<span style="margin-left: 8px;">Model code: ${esc(d.status.model_letter)}</span>` : ''}
                     ${d.status.firmware ? `<span style="margin-left: 8px;">Firmware: ${esc(d.status.firmware)}</span>` : ''}

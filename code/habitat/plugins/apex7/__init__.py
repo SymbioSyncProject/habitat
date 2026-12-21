@@ -409,7 +409,7 @@ class Apex7Device(Device):
         self._hid_path = path
         self.connected = True
         self._connected_at = time.monotonic()
-        self.emit_event("CONNECTED", f"USB-HID ready ({APEX7_ADDRESS})")
+        self.emit_event("CONNECTED", "USB-HID ready (SteelSeries Apex 7)")
         return True
 
     async def disconnect(self):
@@ -721,7 +721,7 @@ class Apex7Device(Device):
         <div class="card" style="margin-bottom: 14px;">
             <div class="card-title">Target Keyboard</div>
             <select id="apex7-device-selector" onchange="apex7UpdateStatus()" style="width: 100%; margin-top: 8px; padding: 8px; border-radius: 6px; background: var(--bg-input, #18181f); color: var(--text); border: 1px solid var(--border);">
-                <option value="{APEX7_ADDRESS}">SteelSeries Apex 7 ({APEX7_ADDRESS})</option>
+                <option value="SteelSeries Apex 7">SteelSeries Apex 7</option>
             </select>
         </div>
 
@@ -788,7 +788,33 @@ var apex7LastResult = null;
 
 function apex7Target() {
     var el = document.getElementById('apex7-device-selector');
-    return el ? el.value : 'USB-1038-1612-MI01';
+    if (el && el.value) return el.value;
+    var entries = Object.entries(deviceState.devices || {});
+    for (var i = 0; i < entries.length; i++) {
+        if (entries[i][1] && entries[i][1].device_type === 'apex7') return entries[i][0];
+    }
+    return 'SteelSeries Apex 7';
+}
+
+function apex7UpdateSelector(devices) {
+    var el = document.getElementById('apex7-device-selector');
+    if (!el) return;
+    var prev = el.value;
+    var entries = Object.entries(devices || {}).filter(function(pair) {
+        return pair[1] && pair[1].device_type === 'apex7';
+    });
+    if (!entries.length) {
+        el.innerHTML = '<option value="SteelSeries Apex 7">SteelSeries Apex 7 (not connected)</option>';
+        return;
+    }
+    el.innerHTML = entries.map(function(pair) {
+        var handle = pair[0];
+        var d = pair[1];
+        return '<option value="' + esc(handle) + '">' + esc(d.name || 'SteelSeries Apex 7') + '</option>';
+    }).join('');
+    if (prev && entries.some(function(pair) { return pair[0] === prev; })) {
+        el.value = prev;
+    }
 }
 
 function apex7CurrentScaleFloat() {
@@ -869,7 +895,7 @@ function apex7UpdateStatus() {
 
 if (!window._pluginRequestResultHooks) window._pluginRequestResultHooks = [];
 window._pluginRequestResultHooks.push(function(msg) {
-    if (!msg || String(msg.address || '').toUpperCase() !== apex7Target()) return;
+    if (!msg || String(msg.address || '').toLowerCase() !== String(apex7Target()).toLowerCase()) return;
     var res = msg.result || {};
     var panel = document.getElementById('apex7-request-result');
     if (!panel) return;
@@ -884,6 +910,7 @@ window._pluginRequestResultHooks.push(function(msg) {
 
 if (!window._pluginStatusHooks) window._pluginStatusHooks = [];
 window._pluginStatusHooks.push(function(data) {
+    apex7UpdateSelector(data.devices);
     apex7UpdateStatus();
 });
 """
@@ -891,10 +918,14 @@ window._pluginStatusHooks.push(function(data) {
     @classmethod
     def skill_section(cls, devices: list[dict], base_url: str) -> str:
         dev_lines = ""
+        example_target = "{{address}}"
         for d in devices:
             s = d.get("status", {})
+            handle = d.get("address", "{{address}}")
+            if example_target == "{{address}}" and handle:
+                example_target = handle
             dev_lines += (
-                f"- **{d.get('name', 'SteelSeries Apex 7')}** (`{d.get('address', APEX7_ADDRESS)}`) — "
+                f"- **{d.get('name', 'SteelSeries Apex 7')}** (`{handle}`) — "
                 f"palette `{s.get('last_requested_palette', '?')}` @ `{s.get('last_requested_brightness_pct', '?')}%`\n"
             )
         palette_bullets = "\n".join(
@@ -903,7 +934,7 @@ window._pluginStatusHooks.push(function(data) {
         )
         return f"""## SteelSeries Apex 7 Keyboard Lighting (`apex7`)
 
-{dev_lines if dev_lines else f"No Apex 7 currently connected (default address when active: `{APEX7_ADDRESS}`)."}
+{dev_lines if dev_lines else "No Apex 7 currently connected (use `/api/status` for its vault handle or nickname when active)."}
 
 ### Palettes (Ambient & Darkroom Orientation Maps)
 
@@ -913,12 +944,12 @@ window._pluginStatusHooks.push(function(data) {
 
 ```bash
 # Flip keyboard to Emerald Canopy at 70% daytime brightness
-curl -s -X POST "{base_url}/api/device/{APEX7_ADDRESS}/request" \\
+curl -s -X POST "{base_url}/api/device/{example_target}/request" \\
   -H "Content-Type: application/json" \\
   -d '{{"request":"palette","params":{{"name":"emerald","scale":0.70}},"actor":"Companion","note":"emerald workshop delight"}}'
 
 # Send 2 slow sinusoidal Garnet Ember breaths (6s each) settling at 25% darkroom
-curl -s -X POST "{base_url}/api/device/{APEX7_ADDRESS}/request" \\
+curl -s -X POST "{base_url}/api/device/{example_target}/request" \\
   -H "Content-Type: application/json" \\
   -d '{{"request":"breathe","params":{{"palette":"garnet","min_scale":0.18,"max_scale":0.70,"period":6.0,"cycles":2,"end_scale":0.25}},"actor":"Companion","note":"slow garnet pulse"}}'
 ```

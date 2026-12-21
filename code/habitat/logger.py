@@ -11,7 +11,7 @@ import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 class LogEntry:
@@ -62,11 +62,13 @@ class Logger:
         max_file_size: int = 5 * 1024 * 1024,  # 5MB
         max_files: int = 10,
         buffer_size: int = 500,
+        scrubber: Callable[[str], str] | None = None,
     ):
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.max_file_size = max_file_size
         self.max_files = max_files
+        self._scrubber: Callable[[str], str] | None = scrubber
 
         # In-memory ring buffer for API access
         self._buffer: deque[LogEntry] = deque(maxlen=buffer_size)
@@ -109,8 +111,16 @@ class Logger:
         if self._current_file_size >= self.max_file_size:
             self._open_log_file()
 
+    def set_scrubber(self, scrubber: Callable[[str], str] | None) -> None:
+        """Attach or replace the hardware-address text scrubber."""
+        self._scrubber = scrubber
+
     def log(self, event: str, detail: str = "", device: str = "", level: str = "info"):
         """Log an event to file, buffer, console, and WebSocket subscribers."""
+        if self._scrubber is not None:
+            event = self._scrubber(event)
+            detail = self._scrubber(detail)
+            device = self._scrubber(device)
         entry = LogEntry(event=event, detail=detail, device=device, level=level)
 
         # Console

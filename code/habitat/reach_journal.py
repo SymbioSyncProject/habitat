@@ -11,7 +11,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import Any, Callable
 
 
 SENSITIVE_PARAM_KEYS = {"cmd", "raw", "payload", "token", "secret", "key", "api_key"}
@@ -28,13 +28,22 @@ class ReachJournal:
     rewrite the JSONL file. This is intentionally simple for v0.1 local state.
     """
 
-    def __init__(self, path: Path, max_events: int = 1000):
+    def __init__(
+        self,
+        path: Path,
+        max_events: int = 1000,
+        sanitizer: Callable[[Any], Any] | None = None,
+    ):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.max_events = max_events
+        self._sanitizer = sanitizer
         self._lock = RLock()
         self._events: list[dict[str, Any]] = []
         self._load()
+
+    def set_sanitizer(self, sanitizer: Callable[[Any], Any] | None) -> None:
+        self._sanitizer = sanitizer
 
     def _load(self):
         if not self.path.exists():
@@ -127,6 +136,8 @@ class ReachJournal:
         }
 
     def record_request(self, envelope: dict) -> dict:
+        if self._sanitizer is not None:
+            envelope = self._sanitizer(envelope)
         request_id = envelope.get("request_id")
         if not request_id:
             raise ValueError("reach event requires request_id")
@@ -164,6 +175,8 @@ class ReachJournal:
 
     def record_result(self, request_id: str, result: Any) -> dict | None:
         summary = self._result_summary(result)
+        if self._sanitizer is not None:
+            summary = self._sanitizer(summary)
         with self._lock:
             idx = self._find_index(request_id)
             if idx is None:
@@ -188,7 +201,10 @@ class ReachJournal:
     def recent(self, limit: int = 100) -> list[dict]:
         with self._lock:
             events = list(self._events[-max(1, min(limit, self.max_events)):])
-        return [dict(e) for e in reversed(events)]
+        out = [dict(e) for e in reversed(events)]
+        if self._sanitizer is not None:
+            return [self._sanitizer(e) for e in out]
+        return out
 
     def set_response_note(self, request_id: str, note: str, author: str = "Human",
                           source_channel: str = "local_ui") -> dict | None:

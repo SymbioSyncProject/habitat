@@ -74,7 +74,10 @@ async def lifespan(app: FastAPI):
     _control_capability = load_or_create_capability(_capability_path)
     logger = Logger(log_dir=_log_dir)
     manager = DeviceManager(config_path=_config_path, logger=logger)
-    reach_journal = ReachJournal(_data_dir / "reach_events.jsonl")
+    reach_journal = ReachJournal(
+        _data_dir / "reach_events.jsonl",
+        sanitizer=manager.vault.sanitize_payload,
+    )
     logger.log("SERVER", f"SymbioSync v{__version__} starting on {_host}:{_port}")
     await manager.start()
     yield
@@ -155,20 +158,24 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _target_handle(address: str) -> str:
+    """Return opaque vault handle (never a raw hardware address)."""
+    raw = (address or "").strip()
+    if raw.upper() == "ALL":
+        return "ALL"
+    if manager is None:
+        return raw
+    return manager.public_id(raw)
+
+
 def _target_alias(address: str) -> str:
-    """Return the human-facing target alias when known."""
-    addr = (address or "").upper()
-    if addr == "ALL":
+    """Return the human-facing target alias (nickname || manufacturer name)."""
+    raw = (address or "").strip()
+    if raw.upper() == "ALL":
         return "all connected devices"
     if manager is None:
-        return addr
-    remembered = manager.remembered.get(addr, {})
-    if remembered.get("name"):
-        return remembered["name"]
-    device = manager.devices.get(addr)
-    if device:
-        return device.name
-    return addr
+        return raw
+    return manager.display_label(raw)
 
 
 def _source_channel(channel: str, actor: str = "") -> str:
@@ -183,15 +190,15 @@ def _source_channel(channel: str, actor: str = "") -> str:
 def _request_envelope(*, address: str, request: str, params: dict, actor: str,
                       note: str = "", source_channel: str) -> dict:
     """Fields that make a touch request accountable without claiming consent/effect."""
-    addr = (address or "").upper()
+    handle = _target_handle(address)
     envelope = {
         "request_id": str(uuid4()),
         "received_at": _utc_now(),
         "source_channel": _source_channel(source_channel, actor),
         "actor": actor or "Unknown",
         "actor_trust": "self_reported",
-        "target_address": addr,
-        "target_alias": _target_alias(addr),
+        "target_address": handle,
+        "target_alias": _target_alias(address),
         "request": request,
         "request_params": params or {},
     }
@@ -227,13 +234,14 @@ def _enrich_request_result(result, envelope: dict):
 
     enriched = {}
     for addr, item in result.items():
+        pub_id = _target_handle(str(addr))
         if isinstance(item, dict):
             per_device = dict(envelope)
-            per_device["target_address"] = str(addr).upper()
+            per_device["target_address"] = pub_id
             per_device["target_alias"] = _target_alias(str(addr))
-            enriched[addr] = _merge_envelope(item, per_device)
+            enriched[pub_id] = _merge_envelope(item, per_device)
         else:
-            enriched[addr] = item
+            enriched[pub_id] = item
     return enriched
 
 
@@ -379,25 +387,23 @@ async def _handle_ws_request(ws: WebSocket, data: dict):
 
     if action == "scan":
         logger.log("<<<MANUAL SCAN INITIATED>>>", "Browser UI requested Bluetooth discovery scan")
-        results = await manager.scan()
-        logger.log("<<<MANUAL SCAN COMPLETED>>>", f"{len(results)} compatible device(s) found")
+        await manager.scan()
+        scan_items = manager.public_scan_results()
+        logger.log("<<<MANUAL SCAN COMPLETED>>>", f"{len(scan_items)} compatible device(s) found")
         await ws.send_json({
             "type": "scan_results",
-            "devices": [
-                {"address": d.address, "name": d.name, "type": d.device_type, "rssi": d.signal_strength}
-                for d in results
-            ],
+            "devices": scan_items,
         })
 
     elif action == "connect":
         addr = data.get("address", "")
         ok = await manager.connect_device(addr)
-        await ws.send_json({"type": "connect_result", "address": addr, "ok": ok})
+        await ws.send_json({"type": "connect_result", "address": _target_handle(addr), "ok": ok})
 
     elif action == "disconnect":
         addr = data.get("address", "")
         await manager.disconnect_device(addr)
-        await ws.send_json({"type": "disconnect_result", "address": addr, "ok": True})
+        await ws.send_json({"type": "disconnect_result", "address": _target_handle(addr), "ok": True})
 
     elif action == "request":
         addr = data.get("address", "")
@@ -410,7 +416,7 @@ async def _handle_ws_request(ws: WebSocket, data: dict):
         )
         await ws.send_json({
             "type": "request_result",
-            "address": addr,
+            "address": envelope["target_address"],
             "result": result,
             "request_id": envelope["request_id"],
             "source_channel": envelope["source_channel"],
@@ -429,24 +435,25 @@ async def _handle_ws_request(ws: WebSocket, data: dict):
         name = data.get("name", "")
         device_type = data.get("device_type", "")
         manager.remember_device(addr, name, device_type)
-        await ws.send_json({"type": "remember_result", "address": addr, "ok": True})
+        await ws.send_json({"type": "remember_result", "address": _target_handle(addr), "ok": True})
 
     elif action == "forget":
         addr = data.get("address", "")
+        pub_id = _target_handle(addr)
         manager.forget_device(addr)
-        await ws.send_json({"type": "forget_result", "address": addr, "ok": True})
+        await ws.send_json({"type": "forget_result", "address": pub_id, "ok": True})
 
     elif action == "toggle_enabled":
         addr = data.get("address", "")
         enabled = data.get("enabled", True)
         manager.set_device_enabled(addr, enabled)
-        await ws.send_json({"type": "toggle_result", "address": addr, "enabled": enabled})
+        await ws.send_json({"type": "toggle_result", "address": _target_handle(addr), "enabled": enabled})
 
     elif action == "rename":
         addr = data.get("address", "")
         name = data.get("name", "")
         ok = manager.rename_device(addr, name)
-        await ws.send_json({"type": "rename_result", "address": addr, "ok": ok, "name": name})
+        await ws.send_json({"type": "rename_result", "address": _target_handle(addr), "ok": ok, "name": name})
 
     elif action == "status":
         status = manager.get_status()
@@ -481,14 +488,15 @@ async def api_biometrics_current(
     """
     for address, device in manager.devices.items():
         if device.device_type == "colmi" and device.connected:
+            pub_id = manager.public_id(address)
             result = await manager.send_request(
-                address,
+                pub_id,
                 "current_biometrics",
                 include_spo2=include_spo2,
                 hr_timeout=hr_timeout,
                 spo2_timeout=spo2_timeout,
             )
-            result["address"] = address
+            result["address"] = pub_id
             return result
 
     return {
@@ -496,8 +504,8 @@ async def api_biometrics_current(
         "error": "no connected biometric device",
         "devices": [
             {
-                "address": address,
-                "name": device.name,
+                "address": manager.public_id(address),
+                "name": manager.display_label(address, fallback=device.name),
                 "device_type": device.device_type,
                 "connected": device.connected,
             }
@@ -509,14 +517,10 @@ async def api_biometrics_current(
 @app.post("/api/scan")
 async def api_scan(timeout: float = Query(default=10.0)):
     logger.log("<<<MANUAL SCAN INITIATED>>>", f"REST API requested Bluetooth discovery scan timeout={timeout}s")
-    results = await manager.scan(timeout=timeout)
-    logger.log("<<<MANUAL SCAN COMPLETED>>>", f"{len(results)} compatible device(s) found")
-    return {
-        "devices": [
-            {"address": d.address, "name": d.name, "type": d.device_type, "rssi": d.signal_strength}
-            for d in results
-        ]
-    }
+    await manager.scan(timeout=timeout)
+    scan_items = manager.public_scan_results()
+    logger.log("<<<MANUAL SCAN COMPLETED>>>", f"{len(scan_items)} compatible device(s) found")
+    return {"devices": scan_items}
 
 
 @app.post("/api/device/{address}/connect")
@@ -524,13 +528,14 @@ async def api_connect(address: str):
     ok = await manager.connect_device(address)
     if not ok:
         raise HTTPException(status_code=503, detail="Connection failed")
-    return {"ok": True, "address": address.upper()}
+    return {"ok": True, "address": _target_handle(address)}
 
 
 @app.post("/api/device/{address}/disconnect")
 async def api_disconnect(address: str):
+    pub_id = _target_handle(address)
     await manager.disconnect_device(address)
-    return {"ok": True, "address": address.upper()}
+    return {"ok": True, "address": pub_id}
 
 
 @app.post("/api/device/{address}/request")
@@ -542,7 +547,7 @@ async def api_request(address: str, body: dict):
     result, envelope = await _execute_device_request(
         address, request, params, actor, note, "rest"
     )
-    await _broadcast_request_result(address.upper(), result, envelope)
+    await _broadcast_request_result(envelope["target_address"], result, envelope)
     return result
 
 
@@ -551,7 +556,7 @@ async def api_remember(address: str, body: dict):
     name = body.get("name", "")
     device_type = body.get("device_type", "")
     manager.remember_device(address, name, device_type)
-    return {"ok": True}
+    return {"ok": True, "address": _target_handle(address)}
 
 
 @app.delete("/api/device/{address}")
@@ -563,7 +568,7 @@ async def api_forget(address: str):
 @app.post("/api/device/{address}/nickname")
 async def api_nickname(address: str, body: dict):
     ok = manager.rename_device(address, body.get("name", ""))
-    return {"ok": ok, "address": address.upper(), "name": body.get("name", "")}
+    return {"ok": ok, "address": _target_handle(address), "name": body.get("name", "")}
 
 
 @app.post("/api/stop")

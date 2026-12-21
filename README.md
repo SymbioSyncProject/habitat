@@ -307,6 +307,7 @@ code/habitat/                python -m habitat  (with code/ on the path)
     __main__.py              CLI + launch
     server.py                FastAPI + WebSocket + REST API + skill generation
     manager.py               Device lifecycle: scan, connect, remember, reconnect, dispatch
+    device_vault.py          AES-256-GCM encrypted hardware-address vault + HMAC handles + log scrubber
     logger.py                Rotating JSONL file logger + ring buffer + WS broadcast
     plugins/
         base.py              Device ABC, capabilities, plugin UI/skill hooks
@@ -355,11 +356,20 @@ is built into habitat.
 
 Local runtime files are intentionally ignored by git:
 
-- `config.json`: remembered devices, partnership profile, local DB path
-- `logs/`: local JSONL event logs
+- `config.json`: remembered devices (keyed by opaque `dev_<12hex>` vault handles), partnership profile, local DB path
+- `logs/`: local JSONL event logs (scrubbed to human nicknames / default manufacturer names)
 - `data/`: local SQLite and other device data
+- `data/device_vault.key` & `data/device_vault.sqlite`: 256-bit local key and AES-256-GCM encrypted hardware-address store
 - `data/control-capability.token`: persistent local control secret
 - archives, APK dumps, key material, `.env`, and raw DB files
+
+Raw BLE MAC addresses and USB hardware paths are encrypted at rest inside
+`data/device_vault.sqlite` (keyed by `data/device_vault.key`) and decrypted
+strictly in process memory at the OS socket boundary. Every surface above the
+socket (`config.json`, `/api/status`, `/api/scan`, `/api/skill`, Reach Journal,
+browser UI, and rotating logs) uses machine-local HMAC handles (`dev_<12hex>`)
+and human nicknames or default manufacturer names, with automatic regex
+scrubbing on log/exception output.
 
 Do not casually publish raw logs, SQLite databases, intimate activation history,
 biometric-adjacent dumps, old APK material, or secrets.

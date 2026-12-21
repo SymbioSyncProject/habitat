@@ -14,6 +14,12 @@ from typing import Type
 
 from bleak import BleakScanner
 
+from .device_vault import (
+    DeviceVault,
+    is_raw_hardware_address,
+    is_vault_handle,
+    normalize_raw_address,
+)
 from .plugins.base import Device, DeviceInfo
 from .plugins.loader import discover_plugins
 from .logger import Logger
@@ -28,11 +34,13 @@ DEVICE_PLUGINS: list[Type[Device]] = list(discover_plugins().values())
 class DeviceManager:
     """Manages BLE device lifecycle: scan, connect, remember, dispatch."""
 
-    def __init__(self, config_path: Path, logger: Logger):
+    def __init__(self, config_path: Path, logger: Logger, vault: DeviceVault | None = None):
         self.config_path = config_path
         self.logger = logger
+        self.vault = vault or DeviceVault(self.config_path.parent / "data" / "device_vault.sqlite")
+        self.logger.set_scrubber(self.vault.scrub_text)
 
-        # Active device instances (address -> Device)
+        # Active device instances (raw_address -> Device, strictly in RAM)
         self.devices: dict[str, Device] = {}
 
         # Partnership profile (human-editable relational context for skill generation)
@@ -43,7 +51,7 @@ class DeviceManager:
         # device-agnostic; each plugin reads its own slice via configure().
         self.plugin_config: dict = {}
 
-        # Remembered devices from config (address -> {name, type, enabled})
+        # Remembered devices from config (device_id -> {name, type, enabled})
         self.remembered: dict[str, dict] = {}
 
         # Background tasks
@@ -61,6 +69,73 @@ class DeviceManager:
         self._load_config()
 
     # ------------------------------------------------------------------
+    # Vault handle & nickname resolution
+    # ------------------------------------------------------------------
+
+    def public_id(self, ref: str) -> str:
+        """Return opaque `dev_<12hex>` handle (or 'all') for any device reference."""
+        s = (ref or "").strip()
+        if s.lower() == "all":
+            return "all"
+        handle = self.vault.resolve_handle(s)
+        if handle:
+            return handle
+        raw = self._resolve_raw(s)
+        if is_raw_hardware_address(raw):
+            return self.vault.handle_for(raw)
+        return s
+
+    def display_label(self, ref: str, fallback: str = "") -> str:
+        """Return human nickname || default manufacturer name; never a raw address."""
+        s = (ref or "").strip()
+        if s.lower() == "all":
+            return "all connected devices"
+        handle = self.vault.resolve_handle(s)
+        rem_name = self.remembered.get(handle or "", {}).get("name", "")
+        raw = self.vault.resolve_raw_address(s)
+        dev_name = self.devices[raw].name if (raw and raw in self.devices) else ""
+        return self.vault.display_label(s, fallback=rem_name or dev_name or fallback)
+
+    def _resolve_raw(self, ref: str) -> str:
+        """Resolve an opaque handle, nickname, manufacturer name, or raw address to raw transport address."""
+        s = (ref or "").strip()
+        if not s:
+            return ""
+        raw = self.vault.resolve_raw_address(s)
+        if raw:
+            return raw
+        lower = s.lower()
+        for info in self._last_scan:
+            if (
+                str(info.extra.get("device_id", "")).lower() == lower
+                or (info.name and info.name.lower() == lower)
+            ):
+                return info.address
+        for addr, dev in self.devices.items():
+            if dev.name and dev.name.lower() == lower:
+                return addr
+        return normalize_raw_address(s)
+
+    def public_scan_results(self) -> list[dict]:
+        """Serialize last scan results using opaque handles and human labels only."""
+        items: list[dict] = []
+        for info in self._last_scan:
+            dev_id = info.extra.get("device_id") or self.vault.register(
+                info.address,
+                default_name=info.name,
+                device_type=info.device_type,
+            )
+            items.append({
+                "address": dev_id,
+                "device_id": dev_id,
+                "name": self.display_label(dev_id, fallback=info.name),
+                "manufacturer_name": self.vault.manufacturer_name(dev_id),
+                "type": info.device_type,
+                "rssi": info.signal_strength,
+            })
+        return items
+
+    # ------------------------------------------------------------------
     # Config persistence
     # ------------------------------------------------------------------
 
@@ -70,8 +145,43 @@ class DeviceManager:
             try:
                 # PowerShell's default UTF-8 writing on some Windows installs can
                 # include a BOM; accept it so hand-edited config files still load.
-                data = json.loads(self.config_path.read_text(encoding="utf-8-sig"))
-                self.remembered = data.get("devices", {})
+                raw_text = self.config_path.read_text(encoding="utf-8-sig")
+                data = json.loads(raw_text)
+                raw_devices = data.get("devices", {})
+                migrated: dict[str, dict] = {}
+                needs_rewrite = False
+                for key, info in raw_devices.items():
+                    info = dict(info or {})
+                    if is_vault_handle(key):
+                        dev_id = key.lower()
+                        if dev_id != key:
+                            needs_rewrite = True
+                        try:
+                            self.vault.register(
+                                dev_id,
+                                nickname=info.get("name", ""),
+                                device_type=info.get("type", ""),
+                            )
+                        except KeyError:
+                            pass
+                        clean_name = self.vault.display_label(dev_id, fallback=info.get("name", ""))
+                    else:
+                        needs_rewrite = True
+                        dev_id = self.vault.register(
+                            key,
+                            default_name=info.get("name", ""),
+                            nickname=info.get("name", ""),
+                            device_type=info.get("type", ""),
+                        )
+                        clean_name = self.vault.display_label(dev_id, fallback=info.get("name", ""))
+                    if clean_name != info.get("name", ""):
+                        needs_rewrite = True
+                    migrated[dev_id] = {
+                        "name": clean_name,
+                        "type": info.get("type", ""),
+                        "enabled": info.get("enabled", True),
+                    }
+                self.remembered = migrated
                 # Positive activation: a plugin is active only if explicitly listed.
                 # New/unconfigured plugins default to DORMANT. Migrate a legacy
                 # dormant_plugins denylist on first load (active = all - dormant) so
@@ -88,6 +198,16 @@ class DeviceManager:
                 if legacy_db:
                     self.plugin_config.setdefault("colmi", {}).setdefault("db_path", legacy_db)
                 self._configure_plugins()
+                if needs_rewrite:
+                    backup_path = self.config_path.parent / "data" / "config.pre-vault.json"
+                    try:
+                        backup_path.parent.mkdir(parents=True, exist_ok=True)
+                        if not backup_path.exists():
+                            backup_path.write_text(raw_text, encoding="utf-8")
+                    except OSError:
+                        pass
+                    self._save_config()
+                    self.logger.log("VAULT", f"Migrated {len(self.remembered)} device address(es) into encrypted vault")
                 self.logger.log("CONFIG", f"Loaded {len(self.remembered)} remembered device(s)")
                 self.logger.log("CONFIG", f"Active plugins: {', '.join(sorted(self.active_plugins)) or '(none — all dormant)'}")
             except Exception as e:
@@ -173,9 +293,16 @@ class DeviceManager:
             for plugin_cls in active_plugins:
                 try:
                     for info in await plugin_cls.discover_local():
-                        info.address = info.address.upper()
+                        info.address = normalize_raw_address(info.address)
+                        dev_id = self.vault.register(
+                            info.address,
+                            default_name=info.name,
+                            device_type=info.device_type,
+                        )
+                        info.extra["device_id"] = dev_id
+                        label = self.display_label(dev_id, fallback=info.name)
                         results.append(info)
-                        self.logger.log("SCAN", f"Found local {info.name} ({info.address})", device=info.name)
+                        self.logger.log("SCAN", f"Found local {label}", device=label)
                 except Exception as e:
                     self.logger.log("SCAN_WARN", f"{plugin_cls.device_type_name()} local discovery error: {e}", level="warn")
 
@@ -188,21 +315,28 @@ class DeviceManager:
             seen_addrs = {r.address for r in results}
             for d in found:
                 name = d.name or ""
-                addr = d.address.upper()
+                addr = normalize_raw_address(d.address)
                 if addr in seen_addrs:
                     continue
                 for plugin_cls in active_plugins:
                     if plugin_cls.scan_filter(name, addr):
                         rssi = getattr(d, "rssi", 0) or 0
+                        dev_id = self.vault.register(
+                            addr,
+                            default_name=name,
+                            device_type=plugin_cls.device_type_name(),
+                        )
+                        label = self.display_label(dev_id, fallback=name)
                         info = DeviceInfo(
                             address=addr,
-                            name=name,
+                            name=label,
                             device_type=plugin_cls.device_type_name(),
                             signal_strength=rssi,
-                            extra={"ble_device": d, "advertised_name": name},
+                            extra={"ble_device": d, "advertised_name": name, "device_id": dev_id},
                         )
                         results.append(info)
-                        self.logger.log("SCAN", f"Found {name} ({addr}) RSSI={rssi}", device=name)
+                        seen_addrs.add(addr)
+                        self.logger.log("SCAN", f"Found {label} RSSI={rssi}", device=label)
                         break
 
             self._last_scan = results
@@ -232,90 +366,97 @@ class DeviceManager:
     def _device_event(self, device: Device, event_type: str, detail: str):
         """Callback: device emits a log event."""
         level = "error" if "FAIL" in event_type else "warn" if "WARN" in event_type else "info"
-        name = self.remembered.get(device.address, {}).get("name") or device.name
+        name = self.display_label(device.address, fallback=device.name)
         self.logger.log(event_type, detail, device=name, level=level)
 
     def _device_disconnected(self, device: Device):
         """Callback: device BLE dropped unexpectedly."""
-        name = self.remembered.get(device.address, {}).get("name") or device.name
-        self.logger.log("DROP", f"{name} ({device.address}) dropped", device=name, level="warn")
+        name = self.display_label(device.address, fallback=device.name)
+        self.logger.log("DROP", f"{name} dropped", device=name, level="warn")
 
     async def connect_device(self, address: str, name: str = "", device_type: str = "",
                              ble_device=None) -> bool:
-        """Connect to a specific device by address.
-
-        Args:
-            ble_device: Optional BLEDevice from a fresh scan. On Windows, passing
-                the BLEDevice object (not just the address string) is critical for
-                short-advertising-window devices like the Colmi ring.
-        """
-        address = address.upper()
+        """Connect to a specific device by handle, nickname, or raw address."""
+        raw_address = self._resolve_raw(address)
+        if not raw_address:
+            return False
 
         # Check if already connected
-        if address in self.devices and self.devices[address].connected:
+        if raw_address in self.devices and self.devices[raw_address].connected:
             return True
 
         # Guard against duplicate concurrent connection attempts
-        if address in self._connecting:
-            self.logger.log("CONNECT_SKIP", f"Already connecting to {address}, skipping duplicate", level="warn")
+        if raw_address in self._connecting:
+            label = self.display_label(raw_address, fallback=name)
+            self.logger.log("CONNECT_SKIP", f"Already connecting to {label}, skipping duplicate", level="warn")
             return False
 
-        self._connecting.add(address)
-
-        # Determine device type from remembered list or scan results
-        # Also carry the BLEDevice object from scan (needed for Windows BLE)
-        scan_info = None
-        if not device_type:
-            if address in self.remembered:
-                device_type = self.remembered[address].get("type", "")
-                name = name or self.remembered[address].get("name", "")
+        self._connecting.add(raw_address)
+        try:
+            dev_id = self.vault.resolve_handle(raw_address)
+            scan_info = None
             for info in self._last_scan:
-                if info.address == address:
-                    device_type = device_type or info.device_type
-                    name = name or info.name
+                if info.address == raw_address:
                     scan_info = info
                     break
+
             if not device_type:
-                for plugin_cls in self.get_active_plugins():
-                    if plugin_cls.scan_filter(name, address):
-                        device_type = plugin_cls.device_type_name()
-                        break
+                if dev_id and dev_id in self.remembered:
+                    device_type = self.remembered[dev_id].get("type", "")
+                    name = name or self.remembered[dev_id].get("name", "")
+                if scan_info:
+                    device_type = device_type or scan_info.device_type
+                    name = name or scan_info.name
+                if not device_type:
+                    for plugin_cls in self.get_active_plugins():
+                        if plugin_cls.scan_filter(name, raw_address):
+                            device_type = plugin_cls.device_type_name()
+                            break
 
-        if not device_type:
-            self.logger.log("CONNECT_FAIL", f"Unknown device type for {address}", level="error")
-            return False
+            if not device_type:
+                self.logger.log("CONNECT_FAIL", f"Unknown device type for {self.display_label(raw_address, fallback=name)}", level="error")
+                return False
 
-        extra = scan_info.extra if scan_info else {}
-        # Prefer explicit ble_device over scan_info's (reconnect passes fresh scan result)
-        if ble_device:
-            extra["ble_device"] = ble_device
-            if getattr(ble_device, "name", None):
-                extra["advertised_name"] = ble_device.name
-        info = DeviceInfo(address=address, name=name, device_type=device_type, extra=extra)
-        device = self._create_device(info)
-        self.devices[address] = device
+            extra = dict(scan_info.extra) if scan_info else {}
+            if ble_device:
+                extra["ble_device"] = ble_device
+                if getattr(ble_device, "name", None):
+                    extra["advertised_name"] = ble_device.name
 
-        try:
+            adv_name = extra.get("advertised_name") or (scan_info.name if scan_info else "") or name
+            if is_raw_hardware_address(raw_address):
+                dev_id = self.vault.register(
+                    raw_address,
+                    default_name=adv_name,
+                    device_type=device_type,
+                )
+                extra["device_id"] = dev_id
+
+            resolved_name = self.display_label(dev_id or raw_address, fallback=name or adv_name)
+            info = DeviceInfo(address=raw_address, name=resolved_name, device_type=device_type, extra=extra)
+            device = self._create_device(info)
+            self.devices[raw_address] = device
+
             ok = await device.connect()
+            if not ok:
+                del self.devices[raw_address]
+            return ok
         finally:
-            self._connecting.discard(address)
-
-        if not ok:
-            del self.devices[address]
-        return ok
+            self._connecting.discard(raw_address)
 
     async def disconnect_device(self, address: str):
         """Disconnect a device. Hang-proof: the device is removed from the live
         set regardless, and a wedged BLE disconnect is bounded by a timeout — so
         one bad device can never block a restart/reset."""
-        address = address.upper()
-        device = self.devices.pop(address, None)
+        raw_address = self._resolve_raw(address)
+        device = self.devices.pop(raw_address, None)
         if not device:
             return
         try:
             await asyncio.wait_for(device.disconnect(), timeout=5.0)
         except Exception as e:
-            self.logger.log("DISCONNECT_FORCED", f"{address}: {type(e).__name__} — removed anyway", level="warn")
+            label = self.display_label(raw_address, fallback=device.name)
+            self.logger.log("DISCONNECT_FORCED", f"{label}: {type(e).__name__} — removed anyway", level="warn")
 
     async def disconnect_all(self):
         """Disconnect all devices in parallel, bounded so one wedged device
@@ -330,47 +471,59 @@ class DeviceManager:
     # ------------------------------------------------------------------
 
     def remember_device(self, address: str, name: str, device_type: str, enabled: bool = True):
-        """Add device to remembered list and persist."""
-        address = address.upper()
-        self.remembered[address] = {
-            "name": name,
-            "type": device_type,
+        """Add device to remembered list (keyed by opaque vault handle) and persist."""
+        raw_address = self._resolve_raw(address)
+        dev_id = self.vault.register(
+            raw_address or address,
+            default_name=name,
+            nickname=name,
+            device_type=device_type,
+        )
+        existing = self.remembered.get(dev_id, {})
+        kept_name = existing.get("name") or self.vault.display_label(dev_id, fallback=name)
+        self.remembered[dev_id] = {
+            "name": kept_name,
+            "type": device_type or existing.get("type", ""),
             "enabled": enabled,
         }
         self._save_config()
-        self.logger.log("REMEMBER", f"{name} ({address})", device=name)
+        self.logger.log("REMEMBER", kept_name, device=kept_name)
 
     def forget_device(self, address: str):
         """Remove device from remembered list."""
-        address = address.upper()
-        if address in self.remembered:
-            name = self.remembered[address].get("name", address)
-            del self.remembered[address]
+        dev_id = self.public_id(address)
+        if dev_id in self.remembered:
+            name = self.remembered[dev_id].get("name") or self.display_label(dev_id)
+            del self.remembered[dev_id]
             self._save_config()
-            self.logger.log("FORGET", f"{name} ({address})", device=name)
+            self.logger.log("FORGET", name, device=name)
 
     def set_device_enabled(self, address: str, enabled: bool):
         """Toggle whether a remembered device should auto-connect."""
-        address = address.upper()
-        if address in self.remembered:
-            self.remembered[address]["enabled"] = enabled
+        dev_id = self.public_id(address)
+        if dev_id in self.remembered:
+            self.remembered[dev_id]["enabled"] = enabled
             self._save_config()
 
     def rename_device(self, address: str, name: str) -> bool:
-        """Give a device a human nickname and persist it when possible."""
-        address = address.upper()
-        name = name.strip()
-        if not name:
+        """Give a device a human nickname and persist it in vault + config."""
+        name = (name or "").strip()
+        if not name or is_raw_hardware_address(name) or is_vault_handle(name):
             return False
 
-        device = self.devices.get(address)
+        raw_address = self._resolve_raw(address)
+        device = self.devices.get(raw_address)
+        dev_id = self.vault.set_nickname(raw_address or address, name)
+        if dev_id is None:
+            return False
+
         if device:
             device.name = name
 
-        if address in self.remembered:
-            self.remembered[address]["name"] = name
+        if dev_id in self.remembered:
+            self.remembered[dev_id]["name"] = name
         elif device:
-            self.remembered[address] = {
+            self.remembered[dev_id] = {
                 "name": name,
                 "type": device.device_type,
                 "enabled": True,
@@ -379,7 +532,7 @@ class DeviceManager:
             return False
 
         self._save_config()
-        self.logger.log("NICKNAME", f"{name} ({address})", device=name)
+        self.logger.log("NICKNAME", name, device=name)
         return True
 
     # ------------------------------------------------------------------
@@ -387,21 +540,25 @@ class DeviceManager:
     # ------------------------------------------------------------------
 
     async def send_request(self, address: str, request: str, **kwargs) -> dict:
-        """Send a request to a specific device."""
-        address = address.upper()
-        device = self.devices.get(address)
+        """Send a request to a specific device by handle, nickname, or raw address."""
+        raw_address = self._resolve_raw(address)
+        device = self.devices.get(raw_address)
         if not device:
             return {"ok": False, "error": "device not found"}
         if not device.connected:
             return {"ok": False, "error": "device not connected"}
-        return await device.send_request(request, **kwargs)
+        res = await device.send_request(request, **kwargs)
+        return self.vault.sanitize_payload(res)
 
     async def send_request_all(self, request: str, **kwargs) -> dict:
-        """Send a request to all connected devices."""
+        """Send a request to all connected devices (keyed by opaque vault handle)."""
         results = {}
         for addr, device in self.devices.items():
             if device.connected:
-                results[addr] = await device.send_request(request, **kwargs)
+                dev_id = self.public_id(addr)
+                results[dev_id] = self.vault.sanitize_payload(
+                    await device.send_request(request, **kwargs)
+                )
         return results
 
     async def stop_all(self) -> dict:
@@ -470,16 +627,19 @@ class DeviceManager:
             ]
             dropped_addrs = {addr for addr, _ in dropped}
 
-            # 2. Remembered devices not yet connected this session
+            # 2. Remembered devices not yet connected this session (decrypt handles in RAM)
             connected_addrs = {addr for addr, dev in self.devices.items() if dev.connected}
-            remembered_not_connected = {
-                addr: info for addr, info in self.remembered.items()
-                if info.get("enabled", True) and addr not in connected_addrs
-                # Also exclude devices we already have (even if disconnected, they're in dropped)
-                and addr not in self.devices
-                # ...and don't chase remembered devices whose plugin is dormant
-                and not self.is_plugin_dormant(info.get("type", ""))
-            }
+            remembered_not_connected: dict[str, dict] = {}
+            for dev_id, info in self.remembered.items():
+                if not info.get("enabled", True):
+                    continue
+                if self.is_plugin_dormant(info.get("type", "")):
+                    continue
+                raw_addr = self.vault.resolve_raw_address(dev_id)
+                if not raw_addr:
+                    continue
+                if raw_addr not in connected_addrs and raw_addr not in self.devices:
+                    remembered_not_connected[raw_addr] = info
 
             if not dropped and not remembered_not_connected:
                 await asyncio.sleep(10.0)
@@ -526,8 +686,8 @@ class DeviceManager:
                 await asyncio.sleep(10.0)
                 continue
 
-            reconnect_names = [dev.name or addr for addr, dev in dropped]
-            autoconnect_names = [info.get("name") or addr for addr, info in remembered_not_connected.items()]
+            reconnect_names = [self.display_label(addr, fallback=dev.name) for addr, dev in dropped]
+            autoconnect_names = [self.display_label(addr, fallback=info.get("name", "")) for addr, info in remembered_not_connected.items()]
             parts = []
             if reconnect_names:
                 parts.append(f"reconnecting dropped ({', '.join(reconnect_names)})")
@@ -592,18 +752,30 @@ class DeviceManager:
     # ------------------------------------------------------------------
 
     def get_status(self) -> dict:
-        """Full system status for API."""
+        """Full system status for API (strictly opaque handles + human labels)."""
         devices = {}
-        for addr, device in self.devices.items():
-            devices[addr] = device.to_dict()
-            if addr in self.remembered and self.remembered[addr].get("name"):
-                devices[addr]["name"] = self.remembered[addr]["name"]
+        for raw_addr, device in self.devices.items():
+            adv_name = device.info.extra.get("advertised_name") or device.name
+            dev_id = self.vault.register(
+                raw_addr,
+                default_name=adv_name,
+                device_type=device.device_type,
+            )
+            serialized = self.vault.sanitize_payload(device.to_dict())
+            serialized["address"] = dev_id
+            serialized["device_id"] = dev_id
+            serialized["name"] = self.display_label(dev_id, fallback=device.name)
+            serialized["manufacturer_name"] = self.vault.manufacturer_name(dev_id)
+            devices[dev_id] = serialized
 
         remembered = {}
-        for addr, info in self.remembered.items():
-            remembered[addr] = {
+        for dev_id, info in self.remembered.items():
+            raw_addr = self.vault.resolve_raw_address(dev_id)
+            remembered[dev_id] = {
                 **info,
-                "connected": addr in self.devices and self.devices[addr].connected,
+                "name": self.display_label(dev_id, fallback=info.get("name", "")),
+                "manufacturer_name": self.vault.manufacturer_name(dev_id),
+                "connected": bool(raw_addr and raw_addr in self.devices and self.devices[raw_addr].connected),
             }
 
         return {
@@ -612,13 +784,5 @@ class DeviceManager:
             "connected_count": sum(1 for d in self.devices.values() if d.connected),
             "scanning": self._scanning,
             "dormant_plugins": sorted({p.device_type_name() for p in DEVICE_PLUGINS} - self.active_plugins),
-            "last_scan": [
-                {
-                    "address": i.address,
-                    "name": i.name,
-                    "type": i.device_type,
-                    "rssi": i.signal_strength,
-                }
-                for i in self._last_scan
-            ],
+            "last_scan": self.public_scan_results(),
         }
