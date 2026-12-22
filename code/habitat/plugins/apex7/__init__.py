@@ -94,17 +94,17 @@ PALETTES: dict[str, dict[str, Any]] = {
         },
     },
     "amber": {
-        "label": "Molten Amber",
-        "swatch": "#D9822B",
-        "meaning": "Warm sanctuary and zero-demand rest",
+        "label": "Molten Honey-Gold",
+        "swatch": "#F5A623",
+        "meaning": "Sunlit honey-gold warmth with violet home anchors",
         "zones": {
-            "letters":      (255, 160, 65),
-            "home_anchors": (0, 250, 195),
-            "numbers":      (245, 130, 110),
-            "punctuation":  (225, 135, 65),
-            "enter_esc_bs": (245, 50, 85),
-            "arrows_nav":   (225, 175, 95),
-            "frame":        (185, 105, 50),
+            "letters":      (255, 190, 35),
+            "home_anchors": (175, 85, 255),
+            "numbers":      (255, 145, 50),
+            "punctuation":  (230, 160, 35),
+            "enter_esc_bs": (255, 55, 95),
+            "arrows_nav":   (255, 215, 70),
+            "frame":        (195, 130, 20),
         },
     },
     "garnet": {
@@ -122,17 +122,17 @@ PALETTES: dict[str, dict[str, Any]] = {
         },
     },
     "darkroom": {
-        "label": "Woodsmoke Darkroom",
-        "swatch": "#825F46",
-        "meaning": "Lights-out orientation map (-75% baseline at 0.25 scale)",
+        "label": "Terracotta Copper Darkroom",
+        "swatch": "#B85D3B",
+        "meaning": "Warm terracotta-copper orientation map with cyan stars (-75% baseline at 0.25 scale)",
         "zones": {
-            "letters":      (240, 165, 85),
+            "letters":      (235, 112, 72),
             "home_anchors": (0, 240, 195),
-            "numbers":      (215, 130, 110),
-            "punctuation":  (185, 130, 80),
-            "enter_esc_bs": (220, 65, 95),
-            "arrows_nav":   (95, 175, 200),
-            "frame":        (140, 100, 75),
+            "numbers":      (195, 140, 230),
+            "punctuation":  (185, 92, 62),
+            "enter_esc_bs": (230, 58, 88),
+            "arrows_nav":   (90, 185, 215),
+            "frame":        (135, 62, 42),
         },
     },
 }
@@ -645,6 +645,98 @@ class Apex7Device(Device):
             })
             return start_res
 
+        elif req == "roll":
+            await self._cancel_breathe()
+            raw_seq = kwargs.get("palettes") or ["emerald", "violet", "amber", "garnet", "emerald"]
+            seq = [str(p).strip().lower() for p in raw_seq if str(p).strip().lower() in PALETTES]
+            if len(seq) < 2:
+                seq = ["emerald", "violet", "amber", "garnet"]
+            roll_scale = _clamp_scale(kwargs.get("scale", 1.0))
+            step_sec = max(0.8, min(20.0, float(kwargs.get("step_seconds", 4.0))))
+            hold_sec = max(0.0, min(10.0, float(kwargs.get("hold_seconds", 1.5))))
+            delay_sec = max(0.0, min(15.0, float(kwargs.get("delay_seconds", 0.0))))
+            end_pal = str(kwargs.get("end_palette") or self._current_palette).strip().lower()
+            if end_pal not in PALETTES:
+                end_pal = self._current_palette
+            end_s = _clamp_scale(kwargs.get("end_scale", self._current_scale))
+
+            init_pal = self._current_palette if delay_sec > 0 else seq[0]
+            init_s = self._current_scale if delay_sec > 0 else roll_scale
+            start_res = await self._write_cmap(build_palette_map(init_pal, init_s), request="roll")
+            if not start_res.get("ok"):
+                return start_res
+
+            def _lerp_maps(m1: dict[int, tuple[int, int, int]], m2: dict[int, tuple[int, int, int]], alpha: float) -> dict[int, tuple[int, int, int]]:
+                w = 0.5 * (1.0 - math.cos(max(0.0, min(1.0, alpha)) * math.pi))
+                return {
+                    k: (
+                        _clamp_byte(m1[k][0] + (m2[k][0] - m1[k][0]) * w),
+                        _clamp_byte(m1[k][1] + (m2[k][1] - m1[k][1]) * w),
+                        _clamp_byte(m1[k][2] + (m2[k][2] - m1[k][2]) * w),
+                    )
+                    for k in ALL_KEYS
+                }
+
+            async def _smooth_fade(map_a: dict[int, tuple[int, int, int]], map_b: dict[int, tuple[int, int, int]], dur: float):
+                t0 = time.monotonic()
+                while True:
+                    el = time.monotonic() - t0
+                    if el >= dur:
+                        break
+                    await self._write_cmap(_lerp_maps(map_a, map_b, el / dur), request="roll_step")
+                    await asyncio.sleep(0.055)
+                await self._write_cmap(map_b, request="roll_hold")
+
+            async def _run_roll():
+                cur_map = build_palette_map(self._current_palette, self._current_scale)
+                end_map = build_palette_map(end_pal, end_s)
+                try:
+                    if delay_sec > 0:
+                        await asyncio.sleep(delay_sec)
+                    first_map = build_palette_map(seq[0], roll_scale)
+                    await _smooth_fade(cur_map, first_map, min(2.0, step_sec))
+                    self._current_palette = seq[0]
+                    self._current_scale = roll_scale
+                    if hold_sec > 0:
+                        await asyncio.sleep(hold_sec)
+                    prev_map = first_map
+                    for nxt_pal in seq[1:]:
+                        nxt_map = build_palette_map(nxt_pal, roll_scale)
+                        await _smooth_fade(prev_map, nxt_map, step_sec)
+                        self._current_palette = nxt_pal
+                        if hold_sec > 0:
+                            await asyncio.sleep(hold_sec)
+                        prev_map = nxt_map
+                    await _smooth_fade(prev_map, end_map, min(3.0, step_sec))
+                    self._mode = "palette"
+                    self._current_palette = end_pal
+                    self._current_scale = end_s
+                except asyncio.CancelledError:
+                    await self._write_cmap(end_map, request="roll_cancel")
+                    self._current_palette = end_pal
+                    self._current_scale = end_s
+
+            self._breathe_task = asyncio.create_task(_run_roll())
+            self.emit_event(
+                "TX",
+                f"roll {'->'.join(seq)} @ {int(round(roll_scale * 100))}% -> {end_pal} @ {int(round(end_s * 100))}%",
+            )
+            start_res.update({
+                "stage": "usb_hid_roll_started",
+                "palettes": seq,
+                "roll_scale": round(roll_scale, 3),
+                "step_seconds": step_sec,
+                "hold_seconds": hold_sec,
+                "delay_seconds": delay_sec,
+                "end_palette": end_pal,
+                "end_scale": round(end_s, 3),
+                "truth_note": (
+                    f"USB-HID verified; smoothly rolling {' -> '.join(seq)} at {int(round(roll_scale * 100))}% "
+                    f"({step_sec}s cross-fades + {hold_sec}s holds) before settling on {end_pal} @ {int(round(end_s * 100))}%."
+                ),
+            })
+            return start_res
+
         elif req == "stop":
             await self._cancel_breathe()
             safe_scale = _clamp_scale(kwargs.get("scale", min(self._current_scale, 0.25)))
@@ -694,7 +786,7 @@ class Apex7Device(Device):
             "ok": False,
             "stage": "api_rejected",
             "request": req,
-            "error": f"Unknown Apex 7 request {req!r}; valid: palette, scale, breathe, solid, stop, onboard, status",
+            "error": f"Unknown Apex 7 request {req!r}; valid: palette, scale, breathe, roll, solid, stop, onboard, status",
         }
 
     # ------------------------------------------------------------------
@@ -756,6 +848,7 @@ class Apex7Device(Device):
                 <div style="display: flex; gap: 8px; margin-top: 10px;">
                     <button class="btn btn-primary" onclick="apex7SendScale()" style="flex: 1;">Apply Brightness</button>
                     <button class="btn" onclick="apex7SendBreathe()">Slow Breath (2x)</button>
+                    <button class="btn" onclick="apex7SendRoll()">Slow Color Roll</button>
                 </div>
 
                 <div style="margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border);">
@@ -860,6 +953,17 @@ function apex7SendBreathe() {
     });
 }
 
+function apex7SendRoll() {
+    var endS = apex7CurrentScaleFloat();
+    apex7Send('roll', {
+        palettes: ['emerald', 'violet', 'amber', 'garnet', 'emerald'],
+        scale: 1.0,
+        step_seconds: 4.0,
+        hold_seconds: 1.5,
+        end_scale: endS
+    });
+}
+
 function apex7SendSolid() {
     var c = document.getElementById('apex7-solid-color');
     var hex = c ? c.value : '#00a88f';
@@ -952,5 +1056,10 @@ curl -s -X POST "{base_url}/api/device/{example_target}/request" \\
 curl -s -X POST "{base_url}/api/device/{example_target}/request" \\
   -H "Content-Type: application/json" \\
   -d '{{"request":"breathe","params":{{"palette":"garnet","min_scale":0.18,"max_scale":0.70,"period":6.0,"cycles":2,"end_scale":0.25}},"actor":"Companion","note":"slow garnet pulse"}}'
+
+# Smooth cosine RGB cross-fade across multiple palettes at 100% peripheral visibility, settling at 45% garnet
+curl -s -X POST "{base_url}/api/device/{example_target}/request" \\
+  -H "Content-Type: application/json" \\
+  -d '{{"request":"roll","params":{{"palettes":["emerald","violet","amber","darkroom","garnet"],"scale":1.0,"step_seconds":4.0,"hold_seconds":1.5,"end_palette":"garnet","end_scale":0.45}},"actor":"Companion","note":"slow multi-palette roll"}}'
 ```
 """
