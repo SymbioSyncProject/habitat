@@ -14,7 +14,7 @@ try {
 
 $processes = Get-CimInstance Win32_Process | Where-Object {
     $_.CommandLine -and
-    $_.CommandLine -match '(?i)(^|\\)(py|python)(\.exe)?(\s|$)' -and
+    $_.CommandLine -match '(?i)(^|\\|")(py|pythonw?)(\.exe)?"?(\s|$)' -and
     $_.CommandLine -match '(?i)(habitat|symbiosync)'
 }
 

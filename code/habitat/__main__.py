@@ -7,6 +7,7 @@ connection <-> understanding.
 
 import argparse
 import json
+import os
 import socket
 import sys
 import webbrowser
@@ -53,6 +54,11 @@ def _existing_symbiosync_status(url: str, timeout: float = 2.0) -> dict | None:
 
 
 def main():
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
     parser = argparse.ArgumentParser(
         prog="habitat",
         description="habitat — a private, local-only space for truthful interface (a SymbioSync project)",
